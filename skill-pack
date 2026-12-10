@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""Batch screen a public GitHub skill pack and install a selection in a new scratch repo."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+HOME = Path(__file__).resolve().parent
+NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+SHA = re.compile(r"[0-9a-f]{40}")
+RISK = {n: i for i, n in enumerate(("NONE", "INFO", "LOW", "MEDIUM", "HIGH", "CRITICAL"))}
+
+def run(argv, cwd, env, **opts):
+    return subprocess.run(argv, cwd=cwd, env=env, check=True, timeout=600, **opts)
+
+def tree(root):
+    data = {}
+    if root.is_symlink() or not root.is_dir():
+        raise ValueError("Invalid skill directory")
+    total = 0
+    for directory, dirs, files in os.walk(root):
+        for name in sorted(dirs + files):
+            p = Path(directory) / name
+            s = p.lstat()
+            if stat.S_ISDIR(s.st_mode):
+                continue
+            total += s.st_size
+            if not stat.S_ISREG(s.st_mode) or s.st_size > 5_000_000 or total > 20_000_000:
+                raise ValueError("Unsupported link, special file or oversized file")
+            data[str(p.relative_to(root))] = (p.read_bytes(), bool(s.st_mode & 0o111))
+    return data
+
+def classify(report, paths):
+    rows = report["results"]
+    if len(rows) != len(paths) or report["summary"]["total_skills_scanned"] != len(paths):
+        raise ValueError("Incomplete scanner coverage")
+    seen = set()
+    results = {}
+    for row in rows:
+        name = row["skill_name"]
+        p = Path(row["skill_path"]).resolve()
+        level = row["max_severity"] or "NONE"
+        findings = row["findings"]
+        if (p not in paths or p in seen or name in results or not NAME.fullmatch(name)
+                or row["findings_count"] != len(findings) or level not in RISK
+                or not set(row["analyzers_used"]) >= {"static_analyzer"}
+                or row["scan_metadata"]["rule_contract"]["status"] != "passed"):
+            raise ValueError("Unexpected or incomplete scanner result")
+        seen.add(p)
+        max_level = max((RISK[f["severity"]] for f in findings), default=0)
+        if RISK[level] != max_level:
+            raise ValueError("Inconsistent severity in scanner result")
+        results[name] = (level, p)
+    if seen != paths:
+        raise ValueError("Not every skill was scanned")
+    return results
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", help="public GitHub owner/repo, optionally @full-commit")
+    parser.add_argument("--scan-only", action="store_true")
+    parser.add_argument("--skill", action="append", help="limit the install to this skill; repeatable")
+    a = parser.parse_args()
+    m = re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*)(?:@([0-9a-f]{40}))?", a.source)
+    if not m or m[1].endswith(".git"):
+        parser.error("Use owner/repo or owner/repo@full-commit.")
+    review = Path(tempfile.mkdtemp(prefix="skill-pack-review-")).resolve()
+    source = review / "source"
+    print("Review files:", review, flush=True)
+    path = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+    env = dict(PATH=path, HOME=str(review), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null",
+               GIT_TERMINAL_PROMPT="0", DISABLE_TELEMETRY="1", npm_config_ignore_scripts="true",
+               npm_config_cache=str(HOME / "cache/npm"), RUST_LOG="error",
+               UV_CACHE_DIR=str(HOME / "cache/uv"), UV_PYTHON_INSTALL_DIR=str(HOME / "cache/python"),
+               UV_TOOL_DIR=str(HOME / "cache/tools"), UV_NO_CONFIG="1")
+    url = "https://github.com/" + m[1] + ".git"
+    if m[2]:
+        source.mkdir()
+        run(["git", "init", "-q"], source, env)
+        run(["git", "fetch", "--depth=1", "--no-tags", url, m[2]], source, env)
+        run(["git", "checkout", "-q", "--detach", "FETCH_HEAD"], source, env)
+    else:
+        run(["git", "clone", "-q", "--depth=1", "--no-tags", url, str(source)], review, env)
+    sha = run(["git", "rev-parse", "HEAD"], source, env, capture_output=True, text=True).stdout.strip()
+    if not SHA.fullmatch(sha) or (m[2] and m[2] != sha):
+        raise ValueError("Git checkout did not match the requested commit")
+    print("Commit:", sha, flush=True)
+    pack = source / "skills"
+    if not pack.is_dir() or pack.is_symlink():
+        raise ValueError("This helper expects a repository with a skills/ directory")
+    paths = set()
+    for directory, dirs, files in os.walk(pack, followlinks=False):
+        for name in dirs + files:
+            p = Path(directory) / name
+            if p.is_symlink():
+                raise ValueError("Unsupported symlink in skills/; inspect this repository manually")
+        if "SKILL.md" in files:
+            paths.add(Path(directory).resolve())
+    if not paths or len(paths) > 200:
+        raise ValueError("Expected 1 to 200 skills inside skills/")
+    for p in paths:
+        tree(p)
+    scan = review / "scan.json"
+    bundled_uv = HOME / "uv"
+    uv = str(bundled_uv) if bundled_uv.is_file() and os.access(bundled_uv, os.X_OK) else shutil.which("uv")
+    if not uv:
+        raise ValueError("uv is required. Install it from https://docs.astral.sh/uv/getting-started/installation/ and add it to PATH.")
+    with scan.open("w") as out:
+        run([str(uv), "-q", "tool", "run", "--python", "3.12", "--from",
+             "cisco-ai-skill-scanner==2.3.3", "skill-scanner", "scan-all",
+             str(pack), "--recursive", "--format", "json"], review, env, stdout=out)
+    results = classify(json.loads(scan.read_text()), paths)
+    eligible = sorted(n for n, (level, _) in results.items() if RISK[level] < RISK["LOW"])
+    withheld = sorted((n, level) for n, (level, _) in results.items() if n not in eligible)
+    print(f"Scanned {len(results)} skills. {len(eligible)} have no low-or-higher findings.")
+    for n, level in withheld:
+        print(f"  Withheld: {n} ({level})")
+    print("Scanner report:", scan)
+    if a.scan_only:
+        return
+    selected = sorted(set(a.skill or eligible))
+    if not selected or any(n not in eligible for n in selected):
+        raise ValueError("Nothing eligible to install or a requested skill was withheld/not found")
+    print("Proposed scratch install:", ", ".join(selected))
+    print("A scan is not a safety or behavior check. Review the files above before approving.")
+    if not sys.stdin.isatty() or input("Type INSTALL to confirm, or press Enter to stop: ") != "INSTALL":
+        print("Nothing installed.")
+        return
+    snapshots = {n: tree(results[n][1]) for n in selected}
+    project = Path(tempfile.mkdtemp(prefix="skill-pack-trial-")).resolve()
+    try:
+        run(["git", "init", "-q"], project, env)
+        run(["npx", "--yes", "skills@1.10.1", "add", m[1] + "@" + sha,
+             "--skill", *selected, "--agent", "codex", "--copy", "--yes"], project, env)
+        lock = json.loads((project / "skills-lock.json").read_text())
+        installed = project / ".agents" / "skills"
+        if lock["version"] != 2 or set(lock["skills"]) != set(selected) or {p.name for p in installed.iterdir()} != set(selected):
+            raise ValueError("Installer did not produce the exact selected set")
+        for n in selected:
+            entry = lock["skills"][n]
+            if (entry["commit"] != sha or entry["installMode"] != "copy"
+                    or snapshots[n] != tree(installed / n)):
+                raise ValueError("Skill differs from the reviewed source: " + n)
+    except BaseException:
+        shutil.rmtree(project)
+        raise
+    print("Verified scratch project:", project)
+    print("No skills were run. Open this folder in a fresh restricted Codex session for behavior tests.")
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError, EOFError) as error:
+        print("Stopped:", str(error), file=sys.stderr)
+        sys.exit(1)
