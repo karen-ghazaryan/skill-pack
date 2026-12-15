@@ -1,6 +1,6 @@
 # skill-pack
 
-Screen a public GitHub agent-skill pack in one command, then install a reviewed selection in a fresh local Codex project. No global skills or existing projects are changed.
+Screen a public GitHub agent-skill pack in one command, then install a reviewed selection in the project folder you run the command from. No global skills are changed.
 
 ## Requirements
 
@@ -14,28 +14,30 @@ Screen a public GitHub agent-skill pack in one command, then install a reviewed 
 ./skill-pack coreyhaines31/marketingskills --scan-only
 ```
 
-Install a selection from the exact commit you reviewed:
+From your project folder, install a selection from the exact commit you reviewed. Use the path to the script in your clone of this repository:
 
 ```sh
-./skill-pack coreyhaines31/marketingskills@911ac974ec2f6891e99622f6fa4b5233fde86878 \
+/path/to/skill-pack/skill-pack coreyhaines31/marketingskills@911ac974ec2f6891e99622f6fa4b5233fde86878 \
   --skill copywriting --skill cro
 ```
 
-Read the report and the selected skills' instructions and referenced files. Type `INSTALL` once to proceed, or press Enter to stop. Without any `--skill` flags, the tool proposes the entire batch that has no low-or-higher findings. `--scan-only` never installs skills. A source without a commit resolves the default branch when you run it; pass `@<full-commit>` to repeat a previous review.
+Read the report and the selected skills' instructions and referenced files. Type `install` (any capitalization) once to proceed, or press Enter to stop. Without any `--skill` flags, the tool proposes the entire batch that has no low-or-higher findings. `--scan-only` never installs skills. A source without a commit resolves the default branch when you run it; pass `@<full-commit>` to repeat a previous review.
 
 ## What happens
 
 1. The tool checks out one commit and scans every discovered skill with [Cisco Skill Scanner](https://github.com/cisco-ai-defense/skill-scanner) (`2.3.3`), without enabling cloud-assisted analysis. It prints the path to the checkout and the JSON report.
 2. It withholds skills with findings rated low or higher, and stops if scanner coverage is incomplete, the output is inconsistent, or an explicitly requested skill is withheld.
-3. With your approval, it uses [Vercel's Skills CLI](https://github.com/vercel-labs/skills) (`1.10.1`) to copy the approved batch into a new temporary Git project. It verifies the selected names, the pinned commit in `skills-lock.json`, and the installed file contents and executable bits against the reviewed checkout.
-4. Open the printed `Verified scratch project` path in a fresh Codex session. Use fake or public inputs with shell networking off and browser and account integrations disconnected. If you want to keep that scratch project, move the entire folder, including `.agents` and `skills-lock.json`, to a persistent location.
+3. With your approval, it uses [Vercel's Skills CLI](https://github.com/vercel-labs/skills) (`1.10.1`) to copy the approved batch into a temporary staging directory. It verifies the selected names, the pinned commit, the file contents, and executable bits against the reviewed checkout before touching your project.
+4. It places the verified batch in `.agents/skills/` and merges the entries into your project's `skills-lock.json`. It refuses to overwrite installed or locked skills. Open this same project in a fresh restricted Codex session to test behavior.
+
+If installation is interrupted, the next install attempt rolls back uncommitted skill copies that still match the transaction record. If a copy was edited or replaced, the installer stops and leaves it for you to inspect. If it detects a lockfile edit while installing, it rolls back its skill copies so you can retry against the updated file. Run other skill installers separately so their lockfile writes do not overlap.
 
 ## Limits
 
 A scan is a filter, not a safety guarantee. `skill-pack` does not execute skills, test their behavior, verify external dependencies they might request later, or set Codex's runtime permissions. A Markdown-only skill can still tell an agent to read or send information. Review updates as new commits before using them.
 
-The report and scratch project are temporary; the dependency cache stays in `cache/` next to this script. The optional local `uv` binary and the cache are ignored by Git and are not distributed with this repo.
+The scan report is temporary; the dependency cache stays in `cache/` next to this script. The optional local `uv` binary and the cache are ignored by Git and are not distributed with this repo.
 
 ## Tested example
 
-At the pinned example commit, the tool screened 53 skills, withheld three, verified a two-skill scratch install (`copywriting` and `cro`), and refused a direct request for the withheld `conversion-tracking` skill. This tests the installer workflow, not the behavior or safety of the other skills.
+In an earlier run at the pinned example commit, the tool screened 53 skills, withheld three, verified a two-skill install in a test project (`copywriting` and `cro`), and refused a direct request for the withheld `conversion-tracking` skill. Later runs with Cisco Skill Scanner 2.3.3 withheld three or four of the same 53 skills. Use the report from your run to decide which skills to review.

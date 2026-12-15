@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
-"""Batch screen a public GitHub skill pack and install a selection in a new scratch repo."""
+"""Batch screen a public GitHub skill pack and install a selection in the current project."""
 import argparse
+from contextlib import contextmanager
+import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -15,11 +18,12 @@ HOME = Path(__file__).resolve().parent
 NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 SHA = re.compile(r"[0-9a-f]{40}")
 RISK = {n: i for i, n in enumerate(("NONE", "INFO", "LOW", "MEDIUM", "HIGH", "CRITICAL"))}
+TRANSACTION = ".skill-pack-transaction"
 
 def run(argv, cwd, env, **opts):
     return subprocess.run(argv, cwd=cwd, env=env, check=True, timeout=600, **opts)
 
-def tree(root):
+def tree(root, *, include_modes=False):
     data = {}
     if root.is_symlink() or not root.is_dir():
         raise ValueError("Invalid skill directory")
@@ -29,11 +33,14 @@ def tree(root):
             p = Path(directory) / name
             s = p.lstat()
             if stat.S_ISDIR(s.st_mode):
+                if include_modes:
+                    data[str(p.relative_to(root))] = (None, stat.S_IMODE(s.st_mode))
                 continue
             total += s.st_size
             if not stat.S_ISREG(s.st_mode) or s.st_size > 5_000_000 or total > 20_000_000:
                 raise ValueError("Unsupported link, special file or oversized file")
-            data[str(p.relative_to(root))] = (p.read_bytes(), bool(s.st_mode & 0o111))
+            mode = stat.S_IMODE(s.st_mode) if include_modes else bool(s.st_mode & 0o111)
+            data[str(p.relative_to(root))] = (p.read_bytes(), mode)
     return data
 
 def classify(report, paths):
@@ -60,6 +67,151 @@ def classify(report, paths):
     if seen != paths:
         raise ValueError("Not every skill was scanned")
     return results
+
+
+@contextmanager
+def project_lock(target):
+    if target == Path.home().resolve():
+        raise ValueError("Run from a project folder, not your home directory")
+    # The directory lock is released on process exit and leaves no guard file.
+    fd = os.open(target, os.O_RDONLY)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError(f"Another install is in progress: {target}") from None
+        yield
+    finally:
+        os.close(fd)
+
+
+def project_skills(target):
+    agents = target / ".agents"
+    skills = agents / "skills"
+    for folder in (agents, skills):
+        if folder.is_symlink() or (folder.exists() and not folder.is_dir()):
+            raise ValueError(f"Invalid project directory: {folder}")
+    return skills
+
+
+def lock_state(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "rb") as file:
+        info = os.fstat(file.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"Invalid project lockfile: {path}")
+        stamp = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
+        return file.read(), stat.S_IMODE(info.st_mode), stamp
+
+
+def read_target(target, selected):
+    skills = project_skills(target)
+    lock_path = target / "skills-lock.json"
+    original = lock_state(lock_path)
+    lock = json.loads(original[0]) if original is not None else {"version": 2, "skills": {}}
+    if not isinstance(lock, dict) or lock.get("version") != 2 or not isinstance(lock.get("skills"), dict):
+        raise ValueError("Expected a version 2 project skills-lock.json; no files changed")
+    occupied = {n.casefold() for n in lock["skills"]}
+    if skills.exists():
+        occupied.update(p.name.casefold() for p in skills.iterdir())
+    collisions = sorted(set(selected) & occupied)
+    if collisions:
+        raise ValueError("Already installed or locked; will not overwrite: " + ", ".join(collisions))
+    return skills, lock_path, lock, original
+
+
+def skill_record(path):
+    info = path.lstat()
+    files = [[name, mode, hashlib.sha256(data).hexdigest() if data is not None else None]
+             for name, (data, mode) in sorted(tree(path, include_modes=True).items())]
+    digest = hashlib.sha256(json.dumps(files).encode()).hexdigest()
+    return [info.st_dev, info.st_ino, stat.S_IMODE(info.st_mode), digest]
+
+
+def recover(target):
+    transaction = target / TRANSACTION
+    if not transaction.exists() and not transaction.is_symlink():
+        return
+    journal = transaction / "journal.json"
+    if transaction.is_symlink() or not transaction.is_dir() or journal.is_symlink() or not journal.is_file():
+        raise ValueError(f"Invalid install transaction: {transaction}")
+    records = json.loads(journal.read_text())
+    if not isinstance(records, dict) or not records or any(not NAME.fullmatch(name) for name in records):
+        raise ValueError(f"Invalid install journal: {journal}")
+    # Replacing the project lock moves this file out of the transaction and commits the install.
+    if (transaction / "skills-lock.json").exists():
+        skills = project_skills(target)
+        moved = []
+        for name, record in records.items():
+            staged = transaction / name
+            dest = skills / name
+            if staged.exists() or not (dest.exists() or dest.is_symlink()):
+                continue
+            try:
+                actual = skill_record(dest)
+            except (OSError, ValueError):
+                actual = None
+            if actual is None or actual != record:
+                raise ValueError(f"Interrupted install found changes at {dest}; inspect {transaction}")
+            moved.append((dest, staged))
+        for dest, staged in moved:
+            dest.rename(staged)
+    # Retire the transaction atomically before deleting its contents.
+    with tempfile.TemporaryDirectory(prefix=".skill-pack-cleanup-", dir=target) as temp:
+        transaction.rename(Path(temp) / "finished")
+
+
+def promote(target, source, new_entries, snapshots):
+    with project_lock(target):
+        recover(target)
+        selected = sorted(new_entries)
+        skills, lock_path, lock, original = read_target(target, selected)
+        lock["skills"].update(new_entries)
+        transaction = target / TRANSACTION
+        created_dirs = []
+        stage = Path(tempfile.mkdtemp(prefix=".skill-pack-stage-", dir=target))
+        try:
+            records = {}
+            for name in selected:
+                shutil.copytree(source / name, stage / name)
+                if tree(stage / name) != snapshots[name]:
+                    raise ValueError("Project copy failed verification: " + name)
+                records[name] = skill_record(stage / name)
+            pending_lock = stage / "skills-lock.json"
+            pending_lock.write_text(json.dumps(lock, indent=2) + "\n")
+            if original is not None:
+                pending_lock.chmod(original[1])
+            (stage / "journal.json").write_text(json.dumps(records))
+            stage.rename(transaction)
+        finally:
+            if stage.exists():
+                shutil.rmtree(stage)
+        try:
+            for path in (skills.parent, skills):
+                if not path.exists():
+                    path.mkdir()
+                    created_dirs.append(path)
+            for name in selected:
+                dest = skills / name
+                if dest.exists() or dest.is_symlink():
+                    raise ValueError("Skill appeared during install; will not overwrite: " + name)
+                (transaction / name).rename(dest)
+            if lock_state(lock_path) != original:
+                raise ValueError("Project lockfile changed during install; retry the install")
+            (transaction / "skills-lock.json").replace(lock_path)
+        except BaseException:
+            recover(target)
+            for path in reversed(created_dirs):
+                try:
+                    path.rmdir()
+                except OSError:
+                    pass
+            raise
+        recover(target)
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -127,31 +279,35 @@ def main():
     selected = sorted(set(a.skill or eligible))
     if not selected or any(n not in eligible for n in selected):
         raise ValueError("Nothing eligible to install or a requested skill was withheld/not found")
-    print("Proposed scratch install:", ", ".join(selected))
+    target = Path.cwd()
+    with project_lock(target):
+        recover(target)
+        read_target(target, selected)
+    print("Project:", target)
+    print("Proposed install:", ", ".join(selected))
     print("A scan is not a safety or behavior check. Review the files above before approving.")
-    if not sys.stdin.isatty() or input("Type INSTALL to confirm, or press Enter to stop: ") != "INSTALL":
+    if not sys.stdin.isatty() or input("Type install to confirm, or press Enter to stop: ").strip().casefold() != "install":
         print("Nothing installed.")
         return
     snapshots = {n: tree(results[n][1]) for n in selected}
-    project = Path(tempfile.mkdtemp(prefix="skill-pack-trial-")).resolve()
-    try:
+    with tempfile.TemporaryDirectory(prefix="skill-pack-staging-") as temp:
+        project = Path(temp).resolve()
         run(["git", "init", "-q"], project, env)
         run(["npx", "--yes", "skills@1.10.1", "add", m[1] + "@" + sha,
              "--skill", *selected, "--agent", "codex", "--copy", "--yes"], project, env)
         lock = json.loads((project / "skills-lock.json").read_text())
-        installed = project / ".agents" / "skills"
-        if lock["version"] != 2 or set(lock["skills"]) != set(selected) or {p.name for p in installed.iterdir()} != set(selected):
+        staged = project / ".agents" / "skills"
+        if lock["version"] != 2 or set(lock["skills"]) != set(selected) or {p.name for p in staged.iterdir()} != set(selected):
             raise ValueError("Installer did not produce the exact selected set")
         for n in selected:
             entry = lock["skills"][n]
             if (entry["commit"] != sha or entry["installMode"] != "copy"
-                    or snapshots[n] != tree(installed / n)):
+                    or snapshots[n] != tree(staged / n)):
                 raise ValueError("Skill differs from the reviewed source: " + n)
-    except BaseException:
-        shutil.rmtree(project)
-        raise
-    print("Verified scratch project:", project)
-    print("No skills were run. Open this folder in a fresh restricted Codex session for behavior tests.")
+        promote(target, staged, lock["skills"], snapshots)
+    print("Verified install in:", target)
+    print("No skills were run. Use a fresh restricted Codex session to test behavior.")
+
 
 if __name__ == "__main__":
     try:
