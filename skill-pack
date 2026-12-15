@@ -94,9 +94,9 @@ def project_skills(target):
     return skills
 
 
-def lock_state(path):
+def lock_state(path, *, dir_fd=None):
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
     except FileNotFoundError:
         return None
     with os.fdopen(fd, "rb") as file:
@@ -123,10 +123,10 @@ def read_target(target, selected):
     return skills, lock_path, lock, original
 
 
-def skill_record(path):
+def skill_record(path, contents):
     info = path.lstat()
     files = [[name, mode, hashlib.sha256(data).hexdigest() if data is not None else None]
-             for name, (data, mode) in sorted(tree(path, include_modes=True).items())]
+             for name, (data, mode) in sorted(contents.items())]
     digest = hashlib.sha256(json.dumps(files).encode()).hexdigest()
     return [info.st_dev, info.st_ino, stat.S_IMODE(info.st_mode), digest]
 
@@ -138,6 +138,55 @@ def lock_record(state):
     return [device, inode, mode, hashlib.sha256(data).hexdigest()]
 
 
+def discard_skill(path, record):
+    contents = tree(path, include_modes=True)
+    if skill_record(path, contents) != record:
+        raise ValueError(f"Interrupted install found changes at {path}")
+    # Walk from directory descriptors without following replacement symlinks.
+    # Entries added after verification are absent from contents and survive.
+    for directory, dirs, files, fd in os.fwalk(path, topdown=False):
+        relative = Path(directory).relative_to(path)
+        for name in files:
+            entry = contents.get(str(relative / name))
+            if entry is not None and entry[0] is not None:
+                state = lock_state(name, dir_fd=fd)
+                if state is None or state[:2] != entry:
+                    raise ValueError(f"Interrupted install found changes at {Path(directory) / name}")
+                os.unlink(name, dir_fd=fd)
+        for name in dirs:
+            entry = contents.get(str(relative / name))
+            if entry is not None and entry[0] is None:
+                os.rmdir(name, dir_fd=fd)
+    path.rmdir()
+
+
+def retire_transaction(transaction, file_records, skill_records):
+    cleanup = Path(tempfile.mkdtemp(prefix=".skill-pack-cleanup-", dir=transaction.parent))
+    retired = cleanup / "finished"
+    try:
+        transaction.rename(retired)
+    except OSError:
+        cleanup.rmdir()
+        raise
+    try:
+        expected = file_records.keys() | skill_records.keys()
+        if any(path.name not in expected for path in retired.iterdir()):
+            raise ValueError("Interrupted install found unexpected files")
+        for name, record in skill_records.items():
+            path = retired / name
+            if path.exists() or path.is_symlink():
+                discard_skill(path, record)
+        for name, record in file_records.items():
+            path = retired / name
+            if lock_record(lock_state(path)) != record:
+                raise ValueError(f"Interrupted install found changes at {path}")
+            path.unlink()
+        retired.rmdir()
+        cleanup.rmdir()
+    except (OSError, ValueError) as error:
+        raise ValueError(f"Recovery kept remaining files at {retired}: {error}") from error
+
+
 def recover(target):
     transaction = target / TRANSACTION
     if not transaction.exists() and not transaction.is_symlink():
@@ -145,7 +194,10 @@ def recover(target):
     journal = transaction / "journal.json"
     if transaction.is_symlink() or not transaction.is_dir() or journal.is_symlink() or not journal.is_file():
         raise ValueError(f"Invalid install transaction: {transaction}")
-    metadata = json.loads(journal.read_text())
+    journal_state = lock_state(journal)
+    if journal_state is None:
+        raise ValueError(f"Invalid install journal: {journal}")
+    metadata = json.loads(journal_state[0])
     if not isinstance(metadata, dict) or metadata.keys() != {"version", "lock", "skills"} or metadata["version"] != 1:
         raise ValueError(f"Invalid install journal: {journal}")
     records = metadata["skills"]
@@ -162,11 +214,13 @@ def recover(target):
     if pending is None:
         if lock_record(lock_state(target / "skills-lock.json")) != lock:
             raise ValueError(f"Cannot verify the interrupted install's lockfile; inspect {transaction}")
-        expected = {"journal.json"}
+        cleanup_metadata = {"journal.json": lock_record(journal_state)}
     else:
         if pending != lock:
             raise ValueError(f"Interrupted install found changes to the staged lockfile; inspect {transaction}")
-        expected = {"journal.json", "skills-lock.json", *records}
+        cleanup_metadata = {"skills-lock.json": pending, "journal.json": lock_record(journal_state)}
+    cleanup_skills = records if pending is not None else {}
+    expected = cleanup_metadata.keys() | cleanup_skills.keys()
     if any(path.name not in expected for path in transaction.iterdir()):
         raise ValueError(f"Interrupted install found unexpected files; inspect {transaction}")
 
@@ -177,13 +231,13 @@ def recover(target):
             staged = transaction / name
             dest = skills / name
             if staged.exists() or staged.is_symlink():
-                if skill_record(staged) != record:
+                if skill_record(staged, tree(staged, include_modes=True)) != record:
                     raise ValueError(f"Interrupted install found changes at {staged}; inspect {transaction}")
                 continue
             if not (dest.exists() or dest.is_symlink()):
                 continue
             try:
-                actual = skill_record(dest)
+                actual = skill_record(dest, tree(dest, include_modes=True))
             except (OSError, ValueError):
                 actual = None
             if actual is None or actual != record:
@@ -191,9 +245,8 @@ def recover(target):
             moved.append((dest, staged))
         for dest, staged in moved:
             dest.rename(staged)
-    # Retire the transaction atomically before deleting its contents.
-    with tempfile.TemporaryDirectory(prefix=".skill-pack-cleanup-", dir=target) as temp:
-        transaction.rename(Path(temp) / "finished")
+    # Retire the transaction atomically before removing verified entries.
+    retire_transaction(transaction, cleanup_metadata, cleanup_skills)
 
 
 def promote(target, source, new_entries, snapshots):
@@ -211,7 +264,7 @@ def promote(target, source, new_entries, snapshots):
                 shutil.copytree(source / name, stage / name)
                 if tree(stage / name) != snapshots[name]:
                     raise ValueError("Project copy failed verification: " + name)
-                records[name] = skill_record(stage / name)
+                records[name] = skill_record(stage / name, tree(stage / name, include_modes=True))
             pending_lock = stage / "skills-lock.json"
             pending_lock.write_text(json.dumps(lock, indent=2) + "\n")
             if original is not None:

@@ -38,6 +38,8 @@ class InstallTransactionTest(unittest.TestCase):
         script = skill / "tool.sh"
         script.write_text("#!/bin/sh\n")
         script.chmod(0o755)
+        (skill / "assets").mkdir()
+        (skill / "assets/template.txt").write_text("fixture template")
         self.snapshots = {"example": installer["tree"](skill)}
         self.transaction = self.project / installer["TRANSACTION"]
 
@@ -143,6 +145,42 @@ class InstallTransactionTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Interrupted install found changes"):
             self.install()
         self.assertEqual(note.read_text(), "keep my notes")
+
+    def test_recovery_preserves_file_added_during_validation(self):
+        self.interrupt_install(after_commit=False)
+        staged = self.transaction / "example"
+        (self.skills / "example").rename(staged)
+        record = installer["skill_record"]
+
+        def add_note(path, contents):
+            result = record(path, contents)
+            if path == staged:
+                (self.transaction / "notes.txt").write_text("added during validation")
+            return result
+
+        with patch.dict(recover.__globals__, skill_record=add_note):
+            with self.assertRaisesRegex(ValueError, "Recovery kept remaining files"):
+                self.install()
+        notes, = self.project.glob(".skill-pack-cleanup-*/finished/notes.txt")
+        self.assertEqual(notes.read_text(), "added during validation")
+        self.assertTrue((notes.parent / "journal.json").is_file())
+
+    def test_cleanup_preserves_file_added_inside_verified_skill(self):
+        self.interrupt_install(after_commit=False)
+        unlink = os.unlink
+
+        def add_note(name, *, dir_fd=None):
+            if name == "template.txt":
+                with os.fdopen(os.open("notes.txt", os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                                       0o600, dir_fd=dir_fd), "w") as note:
+                    note.write("added during cleanup")
+            unlink(name, dir_fd=dir_fd)
+
+        with patch.object(os, "unlink", add_note):
+            with self.assertRaisesRegex(ValueError, "Recovery kept remaining files"):
+                self.install()
+        notes, = self.project.glob(".skill-pack-cleanup-*/finished/example/assets/notes.txt")
+        self.assertEqual(notes.read_text(), "added during cleanup")
 
     def test_install_without_approval_leaves_interrupted_transaction_intact(self):
         self.interrupt_install(after_commit=False)
