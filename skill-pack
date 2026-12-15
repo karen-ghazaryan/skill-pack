@@ -131,6 +131,13 @@ def skill_record(path):
     return [info.st_dev, info.st_ino, stat.S_IMODE(info.st_mode), digest]
 
 
+def lock_record(state):
+    if state is None:
+        return None
+    data, mode, (device, inode, *_) = state
+    return [device, inode, mode, hashlib.sha256(data).hexdigest()]
+
+
 def recover(target):
     transaction = target / TRANSACTION
     if not transaction.exists() and not transaction.is_symlink():
@@ -138,17 +145,42 @@ def recover(target):
     journal = transaction / "journal.json"
     if transaction.is_symlink() or not transaction.is_dir() or journal.is_symlink() or not journal.is_file():
         raise ValueError(f"Invalid install transaction: {transaction}")
-    records = json.loads(journal.read_text())
+    metadata = json.loads(journal.read_text())
+    if not isinstance(metadata, dict) or metadata.keys() != {"version", "lock", "skills"} or metadata["version"] != 1:
+        raise ValueError(f"Invalid install journal: {journal}")
+    records = metadata["skills"]
+    lock = metadata["lock"]
     if not isinstance(records, dict) or not records or any(not NAME.fullmatch(name) for name in records):
         raise ValueError(f"Invalid install journal: {journal}")
-    # Replacing the project lock moves this file out of the transaction and commits the install.
-    if (transaction / "skills-lock.json").exists():
+    if any(not isinstance(record, list) or len(record) != 4
+           or any(type(value) is not int for value in record[:3])
+           or not isinstance(record[3], str) or not re.fullmatch(r"[0-9a-f]{64}", record[3])
+           for record in [lock, *records.values()]):
+        raise ValueError(f"Invalid install journal: {journal}")
+
+    pending = lock_record(lock_state(transaction / "skills-lock.json"))
+    if pending is None:
+        if lock_record(lock_state(target / "skills-lock.json")) != lock:
+            raise ValueError(f"Cannot verify the interrupted install's lockfile; inspect {transaction}")
+        expected = {"journal.json"}
+    else:
+        if pending != lock:
+            raise ValueError(f"Interrupted install found changes to the staged lockfile; inspect {transaction}")
+        expected = {"journal.json", "skills-lock.json", *records}
+    if any(path.name not in expected for path in transaction.iterdir()):
+        raise ValueError(f"Interrupted install found unexpected files; inspect {transaction}")
+
+    if pending is not None:
         skills = project_skills(target)
         moved = []
         for name, record in records.items():
             staged = transaction / name
             dest = skills / name
-            if staged.exists() or not (dest.exists() or dest.is_symlink()):
+            if staged.exists() or staged.is_symlink():
+                if skill_record(staged) != record:
+                    raise ValueError(f"Interrupted install found changes at {staged}; inspect {transaction}")
+                continue
+            if not (dest.exists() or dest.is_symlink()):
                 continue
             try:
                 actual = skill_record(dest)
@@ -184,7 +216,8 @@ def promote(target, source, new_entries, snapshots):
             pending_lock.write_text(json.dumps(lock, indent=2) + "\n")
             if original is not None:
                 pending_lock.chmod(original[1])
-            (stage / "journal.json").write_text(json.dumps(records))
+            journal = {"version": 1, "lock": lock_record(lock_state(pending_lock)), "skills": records}
+            (stage / "journal.json").write_text(json.dumps(journal))
             stage.rename(transaction)
         finally:
             if stage.exists():
@@ -280,11 +313,15 @@ def main():
     if not selected or any(n not in eligible for n in selected):
         raise ValueError("Nothing eligible to install or a requested skill was withheld/not found")
     target = Path.cwd()
+    transaction = target / TRANSACTION
     with project_lock(target):
-        recover(target)
-        read_target(target, selected)
+        needs_recovery = transaction.exists() or transaction.is_symlink()
+        if not needs_recovery:
+            read_target(target, selected)
     print("Project:", target)
     print("Proposed install:", ", ".join(selected))
+    if needs_recovery:
+        print("Approval also starts recovery of an earlier install.")
     print("A scan is not a safety or behavior check. Review the files above before approving.")
     if not sys.stdin.isatty() or input("Type install to confirm, or press Enter to stop: ").strip().casefold() != "install":
         print("Nothing installed.")

@@ -1,7 +1,12 @@
+from contextlib import redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
 import runpy
+import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -112,6 +117,64 @@ class InstallTransactionTest(unittest.TestCase):
             self.install()
         self.assertEqual(added.read_text(), "keep my edits")
         self.assertTrue(self.transaction.is_dir())
+
+    def test_recovery_preserves_unexpected_transaction_file(self):
+        self.interrupt_install(after_commit=True)
+        note = self.transaction / "notes.txt"
+        note.write_text("keep my notes")
+        with self.assertRaisesRegex(ValueError, "unexpected files"):
+            self.install()
+        self.assertEqual(note.read_text(), "keep my notes")
+        self.assertTrue((self.skills / "example/tool.sh").is_file())
+
+    def test_recovery_requires_proof_that_lockfile_was_committed(self):
+        self.interrupt_install(after_commit=False)
+        (self.transaction / "skills-lock.json").unlink()
+        with self.assertRaisesRegex(ValueError, "Cannot verify the interrupted install's lockfile"):
+            self.install()
+        self.assertTrue((self.transaction / "journal.json").is_file())
+        self.assertTrue((self.skills / "example/tool.sh").is_file())
+
+    def test_recovery_preserves_edits_in_a_staged_copy(self):
+        self.interrupt_install(after_commit=False)
+        (self.skills / "example").rename(self.transaction / "example")
+        note = self.transaction / "example/notes.txt"
+        note.write_text("keep my notes")
+        with self.assertRaisesRegex(ValueError, "Interrupted install found changes"):
+            self.install()
+        self.assertEqual(note.read_text(), "keep my notes")
+
+    def test_install_without_approval_leaves_interrupted_transaction_intact(self):
+        self.interrupt_install(after_commit=False)
+        staged_lock = self.transaction / "skills-lock.json"
+        before = staged_lock.read_bytes()
+        main = installer["main"]
+
+        def review_fixture(argv, cwd, env, **options):
+            if argv[:2] == ["git", "clone"]:
+                shutil.copytree(self.source, Path(argv[-1]) / "skills")
+                (Path(argv[-1]) / "skills/example/SKILL.md").write_text("fixture")
+            elif argv[:2] == ["git", "rev-parse"]:
+                return subprocess.CompletedProcess(argv, 0, stdout="a" * 40 + "\n")
+            else:
+                json.dump({}, options["stdout"])
+
+        def classify_fixture(report, paths):
+            return {"example": ("NONE", next(iter(paths)))}
+
+        for is_terminal, extra_args in ((True, []), (False, []), (True, ["--scan-only"])):
+            with self.subTest(terminal=is_terminal, args=extra_args):
+                stdin = io.StringIO("\n")
+                argv = ["skill-pack", "fixture/pack", "--skill", "example", *extra_args]
+                with patch.object(stdin, "isatty", return_value=is_terminal), patch.object(sys, "stdin", stdin), \
+                        patch.object(sys, "argv", argv), patch.object(Path, "cwd", return_value=self.project), \
+                        patch.object(shutil, "which", return_value="uv"), \
+                        patch.object(tempfile, "tempdir", str(self.project.parent)), redirect_stdout(io.StringIO()), \
+                        patch.dict(main.__globals__, run=review_fixture, classify=classify_fixture):
+                    main()
+                self.assertEqual(staged_lock.read_bytes(), before)
+                self.assertTrue((self.skills / "example/tool.sh").is_file())
+                self.assertEqual(set(json.loads(self.lock_path.read_text())["skills"]), {"existing"})
 
     def test_two_installers_cannot_promote_to_same_project(self):
         with project_lock(self.project), self.assertRaisesRegex(ValueError, "Another install is in progress"):

@@ -30,7 +30,7 @@ Read the report and the selected skills' instructions and referenced files. Type
 3. With your approval, it uses [Vercel's Skills CLI](https://github.com/vercel-labs/skills) (`1.10.1`) to copy the approved batch into a temporary staging directory. It verifies the selected names, the pinned commit, the file contents, and executable bits against the reviewed checkout before touching your project.
 4. It places the verified batch in `.agents/skills/` and merges the entries into your project's `skills-lock.json`. It refuses to overwrite installed or locked skills. Open this same project in a fresh restricted Codex session to test behavior.
 
-If installation is interrupted, the next install attempt rolls back uncommitted skill copies that still match the transaction record. If a copy was edited or replaced, the installer stops and leaves it for you to inspect. If it detects a lockfile edit while installing, it rolls back its skill copies so you can retry against the updated file. Run other skill installers separately so their lockfile writes do not overlap.
+After you approve a retry, the installer checks the interrupted transaction and rolls back uncommitted copies that still match its record. If it finds edited copies, unexpected files, or an unverifiable lockfile, it stops and leaves those files for you to inspect. If it detects a lockfile edit while installing, it rolls back its skill copies so you can retry against the updated file. Run other skill installers separately so their lockfile writes do not overlap.
 
 ## Limits
 
