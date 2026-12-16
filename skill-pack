@@ -54,6 +54,8 @@ def classify(report, paths):
         p = Path(row["skill_path"]).resolve()
         level = row["max_severity"] or "NONE"
         findings = row["findings"]
+        if level == "SAFE" and not findings:
+            level = "NONE"
         if (p not in paths or p in seen or name in results or not NAME.fullmatch(name)
                 or row["findings_count"] != len(findings) or level not in RISK
                 or not set(row["analyzers_used"]) >= {"static_analyzer"}

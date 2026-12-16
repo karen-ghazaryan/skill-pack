@@ -18,6 +18,25 @@ recover = installer["recover"]
 project_lock = installer["project_lock"]
 
 
+class ScannerResultTest(unittest.TestCase):
+    def test_safe_is_accepted_only_for_a_clean_result(self):
+        path = Path("/tmp/review-since").resolve()
+        row = {
+            "skill_name": "review-since",
+            "skill_path": str(path),
+            "max_severity": "SAFE",
+            "findings": [],
+            "findings_count": 0,
+            "analyzers_used": ["static_analyzer"],
+            "scan_metadata": {"rule_contract": {"status": "passed"}},
+        }
+        report = {"results": [row], "summary": {"total_skills_scanned": 1}}
+        self.assertEqual(installer["classify"](report, {path}), {"review-since": ("NONE", path)})
+        row.update(findings=[{"severity": "LOW"}], findings_count=1)
+        with self.assertRaisesRegex(ValueError, "Unexpected or incomplete scanner result"):
+            installer["classify"](report, {path})
+
+
 class InstallTransactionTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
