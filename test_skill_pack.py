@@ -37,6 +37,111 @@ class ScannerResultTest(unittest.TestCase):
             installer["classify"](report, {path})
 
 
+class VerifyCommandTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        self.repo = root / "remote"
+        self.repo.mkdir()
+        self.project = root / "project"
+        self.project.mkdir()
+        self.skills = self.project / ".agents/skills"
+        self.lock_path = self.project / "skills-lock.json"
+        self.fetches = []
+        source = self.repo / "skills/group/example"
+        (source / "assets").mkdir(parents=True)
+        (source / "SKILL.md").write_text("reviewed instructions\n")
+        (source / "assets/template.txt").write_text("reviewed template\n")
+        (source / "tool.sh").write_text("#!/bin/sh\n")
+        (source / "tool.sh").chmod(0o755)
+        second = self.repo / "skills/second"
+        second.mkdir()
+        (second / "SKILL.md").write_text("second skill\n")
+        self.git("init", "-q")
+        self.git("add", "skills")
+        self.git("commit", "-qm", "Record the reviewed skills")
+        self.pin = self.git("rev-parse", "HEAD").strip()
+        shutil.copytree(source, self.skills / "example")
+        shutil.copytree(second, self.skills / "second")
+        self.entries = {
+            name: {"source": "fixture/pack", "sourceType": "github", "commit": self.pin,
+                   "skillPath": path, "installMode": "copy"}
+            for name, path in (("example", "skills/group/example/SKILL.md"), ("second", "skills/second/SKILL.md"))
+        }
+        self.write_lock()
+        (source / "SKILL.md").write_text("a later upstream change\n")
+        self.git("commit", "-qam", "Change a skill after the pinned commit")
+
+    def git(self, *args):
+        return subprocess.check_output(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                                        *args], cwd=self.repo, text=True)
+
+    def write_lock(self):
+        self.lock_path.write_text(json.dumps({"version": 2, "skills": self.entries}))
+
+    def run_verify(self):
+        def fetch_fixture(argv, cwd, env, **options):
+            if argv[:2] == ["git", "fetch"]:
+                self.fetches.append(argv[-1])
+                self.assertEqual(argv[-2], "https://github.com/fixture/pack.git")
+                argv = [*argv[:-2], str(self.repo), argv[-1]]
+            return subprocess.run(argv, cwd=cwd, env=env, check=True, **options)
+
+        def snapshot():
+            return {str(p.relative_to(self.project)): (p.lstat().st_mode, os.readlink(p) if p.is_symlink()
+                    else p.read_bytes() if p.is_file() else None) for p in self.project.rglob("*")}
+
+        before = snapshot()
+        output = io.StringIO()
+        main = installer["main"]
+        with patch.object(sys, "argv", ["skill-pack", "verify"]), patch.object(Path, "cwd", return_value=self.project), \
+                patch.dict(os.environ, TMPDIR=str(self.project)), \
+                patch.dict(main.__globals__, run=fetch_fixture), redirect_stdout(output):
+            result = main()
+        self.assertEqual(snapshot(), before)
+        return result, output.getvalue()
+
+    def test_clean_skills_share_one_checkout_of_the_pinned_commit(self):
+        status, output = self.run_verify()
+        self.assertEqual(status, 0)
+        self.assertIn("Verified 2 of 2 locked skills.", output)
+        self.assertEqual(self.fetches, [self.pin])
+
+    def test_verify_reports_missing_changed_and_extra_files_without_writing(self):
+        skill = self.skills / "example"
+        (skill / "SKILL.md").unlink()
+        (skill / "assets/template.txt").write_text("edited\n")
+        (skill / "tool.sh").chmod(0o644)
+        (skill / "extra-link").symlink_to(self.repo, target_is_directory=True)
+        shutil.rmtree(self.skills / "second")
+        (self.skills / "manual").mkdir()
+        status, output = self.run_verify()
+        self.assertEqual(status, 1)
+        for line in ("Missing: 'example/SKILL.md'", "Missing: 'second/SKILL.md'",
+                     "Changed: 'example/assets/template.txt'", "Changed: 'example/tool.sh'",
+                     "Extra: 'example/extra-link'", "Extra (no lock entry): 'manual'"):
+            self.assertIn(line, output)
+
+    def test_replaced_skill_directory_is_reported_without_following_its_link(self):
+        shutil.rmtree(self.skills / "example")
+        (self.skills / "example").symlink_to(self.repo / "skills/group/example", target_is_directory=True)
+        status, output = self.run_verify()
+        self.assertEqual(status, 1)
+        self.assertIn("Changed: 'example'", output)
+        self.assertIn("Verified 1 of 2 locked skills.", output)
+
+    def test_invalid_pins_and_paths_do_not_trigger_fetches(self):
+        self.entries["example"]["commit"] = "main"
+        self.entries["second"]["skillPath"] = "skills/../SKILL.md"
+        self.write_lock()
+        status, output = self.run_verify()
+        self.assertEqual(status, 1)
+        self.assertIn("Expected a full pinned commit", output)
+        self.assertIn("Expected a repo-relative", output)
+        self.assertEqual(self.fetches, [])
+
+
 class InstallTransactionTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
