@@ -23,6 +23,18 @@ From your project folder, install a selection from the exact commit you reviewed
 
 Read the report and the selected skills' instructions and referenced files. Type `install` (any capitalization) once to proceed, or press Enter to stop. Without any `--skill` flags, the tool proposes the entire batch that has no low-or-higher findings. `--scan-only` never installs skills. A source without a commit resolves the default branch when you run it; pass `@<full-commit>` to repeat a previous review.
 
+## Verify installed skills
+
+Run verification from the project where you installed the skills.
+
+```sh
+/path/to/skill-pack/skill-pack verify
+```
+
+Verification reads `skills-lock.json` and fetches each pinned public GitHub commit into a temporary checkout. It compares the files and executable bits in `.agents/skills/` with the pinned source. The report lists missing, changed, and extra files, along with entries it could not verify and installed skills without lock entries. Exit status is 0 when everything matches and 1 if verification finds a discrepancy or cannot complete.
+
+The project and lockfile are read-only during verification. This command needs Git and network access. It checks file integrity against the lockfile pins. The scan and agent behavior tests are separate steps.
+
 ## What happens
 
 1. The tool checks out one commit and scans every discovered skill with [Cisco Skill Scanner](https://github.com/cisco-ai-defense/skill-scanner) (`2.3.3`), without enabling cloud-assisted analysis. It prints the path to the checkout and the JSON report.

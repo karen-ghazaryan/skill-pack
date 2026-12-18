@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Batch screen a public GitHub skill pack and install a selection in the current project."""
+"""Screen, install, or verify project skills from public GitHub repositories."""
 import argparse
 from contextlib import contextmanager
 import fcntl
@@ -17,18 +17,40 @@ import tempfile
 HOME = Path(__file__).resolve().parent
 NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 SHA = re.compile(r"[0-9a-f]{40}")
+GITHUB_REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*")
 RISK = {n: i for i, n in enumerate(("NONE", "INFO", "LOW", "MEDIUM", "HIGH", "CRITICAL"))}
 TRANSACTION = ".skill-pack-transaction"
 
 def run(argv, cwd, env, **opts):
     return subprocess.run(argv, cwd=cwd, env=env, check=True, timeout=600, **opts)
 
+def git_environment(scratch):
+    return dict(PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", HOME=str(scratch),
+                GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null", GIT_TERMINAL_PROMPT="0")
+
+def checkout_source(repo, pin, source, env, **opts):
+    url = "https://github.com/" + repo + ".git"
+    if pin:
+        source.mkdir()
+        run(["git", "init", "-q"], source, env, **opts)
+        run(["git", "fetch", "--depth=1", "--no-tags", url, pin], source, env, **opts)
+        run(["git", "checkout", "-q", "--detach", "FETCH_HEAD"], source, env, **opts)
+    else:
+        run(["git", "clone", "-q", "--depth=1", "--no-tags", url, str(source)], source.parent, env, **opts)
+    commit = run(["git", "rev-parse", "HEAD"], source, env, capture_output=True, text=True).stdout.strip()
+    if not SHA.fullmatch(commit) or (pin and pin != commit):
+        raise ValueError("Git checkout did not match the requested commit")
+    return commit
+
+def raise_walk_error(error):
+    raise error
+
 def tree(root, *, include_modes=False):
     data = {}
     if root.is_symlink() or not root.is_dir():
         raise ValueError("Invalid skill directory")
     total = 0
-    for directory, dirs, files in os.walk(root):
+    for directory, dirs, files in os.walk(root, onerror=raise_walk_error):
         for name in sorted(dirs + files):
             p = Path(directory) / name
             s = p.lstat()
@@ -96,7 +118,7 @@ def project_skills(target):
     return skills
 
 
-def lock_state(path, *, dir_fd=None):
+def lock_state(path, *, dir_fd=None, limit=-1):
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
     except FileNotFoundError:
@@ -106,16 +128,21 @@ def lock_state(path, *, dir_fd=None):
         if not stat.S_ISREG(info.st_mode):
             raise ValueError(f"Invalid project lockfile: {path}")
         stamp = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
-        return file.read(), stat.S_IMODE(info.st_mode), stamp
+        return file.read(limit), stat.S_IMODE(info.st_mode), stamp
+
+
+def project_lockfile(data):
+    lock = json.loads(data)
+    if not isinstance(lock, dict) or lock.get("version") != 2 or not isinstance(lock.get("skills"), dict):
+        raise ValueError("Expected a version 2 project skills-lock.json; no files changed")
+    return lock
 
 
 def read_target(target, selected):
     skills = project_skills(target)
     lock_path = target / "skills-lock.json"
     original = lock_state(lock_path)
-    lock = json.loads(original[0]) if original is not None else {"version": 2, "skills": {}}
-    if not isinstance(lock, dict) or lock.get("version") != 2 or not isinstance(lock.get("skills"), dict):
-        raise ValueError("Expected a version 2 project skills-lock.json; no files changed")
+    lock = project_lockfile(original[0]) if original is not None else {"version": 2, "skills": {}}
     occupied = {n.casefold() for n in lock["skills"]}
     if skills.exists():
         occupied.update(p.name.casefold() for p in skills.iterdir())
@@ -301,35 +328,130 @@ def promote(target, source, new_entries, snapshots):
         recover(target)
 
 
+def locked_skill(name, entry):
+    if not NAME.fullmatch(name) or not isinstance(entry, dict):
+        raise ValueError("Invalid locked skill")
+    repo, pin, path = (entry.get(key) for key in ("source", "commit", "skillPath"))
+    if (not isinstance(repo, str) or not GITHUB_REPO.fullmatch(repo) or repo.endswith(".git")
+            or entry.get("sourceType", "github") != "github"):
+        raise ValueError("Expected a public GitHub owner/repo source")
+    if not isinstance(pin, str) or not SHA.fullmatch(pin):
+        raise ValueError("Expected a full pinned commit")
+    parts = path.split("/") if isinstance(path, str) else []
+    if (len(parts) < 2 or parts[0] != "skills" or parts[-1] != "SKILL.md"
+            or any(part in ("", ".", "..") for part in parts)):
+        raise ValueError("Expected a repo-relative skills/.../SKILL.md path")
+    return repo, pin, parts
+
+
+def pinned_tree(source, parts):
+    path = source
+    for part in parts:
+        path /= part
+        if path.is_symlink():
+            raise ValueError("Pinned skill path contains a symlink")
+    if not path.is_file():
+        raise ValueError("Pinned skill path does not contain SKILL.md")
+    return tree(path.parent)
+
+
+def skill_differences(root, expected):
+    if root.is_symlink() or (root.exists() and not root.is_dir()):
+        return [("Changed", root.name)]
+    missing = set(expected)
+    changed, extra = [], []
+    if root.exists():
+        for directory, dirs, files, fd in os.fwalk(root, onerror=raise_walk_error):
+            relative = Path(directory).relative_to(root)
+            for name in dirs + files:
+                path = str(relative / name)
+                mode = os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode
+                if path in expected:
+                    missing.remove(path)
+                    data, executable = expected[path]
+                    actual = lock_state(name, dir_fd=fd, limit=len(data) + 1) if stat.S_ISREG(mode) else None
+                    if actual is None or (actual[0], bool(actual[1] & 0o111)) != (data, executable):
+                        changed.append(path)
+                elif not stat.S_ISDIR(mode):
+                    extra.append(path)
+    return [(label, root.name + "/" + path)
+            for label, paths in (("Missing", missing), ("Changed", changed), ("Extra", extra))
+            for path in sorted(paths)]
+
+
+def verify(target):
+    with project_lock(target):
+        skills = project_skills(target)
+        original = lock_state(target / "skills-lock.json")
+        if original is None:
+            raise ValueError("No project skills-lock.json found")
+        entries = project_lockfile(original[0])["skills"]
+        extra = sorted(path.name for path in skills.iterdir() if path.name not in entries) if skills.exists() else []
+        for name in extra:
+            print(f"Extra (no lock entry): {name!r}")
+        groups = {}
+        for name, entry in sorted(entries.items()):
+            try:
+                repo, pin, parts = locked_skill(name, entry)
+            except ValueError as error:
+                print(f"Unverifiable {name!r}: {error}")
+                continue
+            groups.setdefault((repo.lower(), pin), []).append((name, parts))
+
+        verified = 0
+        if groups:
+            roots = [Path(path).resolve() for path in (os.environ.get("TMPDIR") or "/tmp", "/tmp", "/var/tmp")]
+            temp_root = next((path for path in roots
+                              if path != target and target not in path.parents and path.is_dir()), None)
+            if temp_root is None:
+                raise ValueError("Cannot create temporary checkouts outside this project")
+            with tempfile.TemporaryDirectory(prefix="skill-pack-verify-", dir=temp_root) as temp:
+                scratch = Path(temp)
+                for index, ((repo, pin), locked) in enumerate(groups.items()):
+                    source = scratch / f"source-{index}"
+                    try:
+                        checkout_source(repo, pin, source, git_environment(scratch), capture_output=True)
+                    except (OSError, ValueError, subprocess.SubprocessError) as error:
+                        print(f"Unverifiable {repo}@{pin} ({', '.join(name for name, _ in locked)}): {error}")
+                        continue
+                    for name, parts in locked:
+                        try:
+                            differences = skill_differences(skills / name, pinned_tree(source, parts))
+                        except (OSError, ValueError) as error:
+                            print(f"Unverifiable {name!r}: {error}")
+                            continue
+                        for label, path in differences:
+                            print(f"{label}: {path!r}")
+                        if not differences:
+                            print(f"Verified {name} at {pin}")
+                            verified += 1
+        print(f"Verified {verified} of {len(entries)} locked skills.")
+        return int(verified != len(entries) or bool(extra))
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    if sys.argv[1:2] == ["verify"]:
+        parser = argparse.ArgumentParser(prog="skill-pack verify",
+                                         description="Compare project skills with their pinned commits.")
+        parser.parse_args(sys.argv[2:])
+        return verify(Path.cwd())
+
+    parser = argparse.ArgumentParser(description=__doc__, epilog="Use skill-pack verify to check installed skills.")
     parser.add_argument("source", help="public GitHub owner/repo, optionally @full-commit")
     parser.add_argument("--scan-only", action="store_true")
     parser.add_argument("--skill", action="append", help="limit the install to this skill; repeatable")
     a = parser.parse_args()
-    m = re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*)(?:@([0-9a-f]{40}))?", a.source)
+    m = re.fullmatch(rf"({GITHUB_REPO.pattern})(?:@({SHA.pattern}))?", a.source)
     if not m or m[1].endswith(".git"):
         parser.error("Use owner/repo or owner/repo@full-commit.")
     review = Path(tempfile.mkdtemp(prefix="skill-pack-review-")).resolve()
     source = review / "source"
     print("Review files:", review, flush=True)
-    path = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
-    env = dict(PATH=path, HOME=str(review), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null",
-               GIT_TERMINAL_PROMPT="0", DISABLE_TELEMETRY="1", npm_config_ignore_scripts="true",
+    env = dict(git_environment(review), DISABLE_TELEMETRY="1", npm_config_ignore_scripts="true",
                npm_config_cache=str(HOME / "cache/npm"), RUST_LOG="error",
                UV_CACHE_DIR=str(HOME / "cache/uv"), UV_PYTHON_INSTALL_DIR=str(HOME / "cache/python"),
                UV_TOOL_DIR=str(HOME / "cache/tools"), UV_NO_CONFIG="1")
-    url = "https://github.com/" + m[1] + ".git"
-    if m[2]:
-        source.mkdir()
-        run(["git", "init", "-q"], source, env)
-        run(["git", "fetch", "--depth=1", "--no-tags", url, m[2]], source, env)
-        run(["git", "checkout", "-q", "--detach", "FETCH_HEAD"], source, env)
-    else:
-        run(["git", "clone", "-q", "--depth=1", "--no-tags", url, str(source)], review, env)
-    sha = run(["git", "rev-parse", "HEAD"], source, env, capture_output=True, text=True).stdout.strip()
-    if not SHA.fullmatch(sha) or (m[2] and m[2] != sha):
-        raise ValueError("Git checkout did not match the requested commit")
+    sha = checkout_source(m[1], m[2], source, env)
     print("Commit:", sha, flush=True)
     pack = source / "skills"
     if not pack.is_dir() or pack.is_symlink():
@@ -403,7 +525,7 @@ def main():
 
 if __name__ == "__main__":
     try:
-        main()
+        sys.exit(main())
     except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError, EOFError) as error:
         print("Stopped:", str(error), file=sys.stderr)
         sys.exit(1)
