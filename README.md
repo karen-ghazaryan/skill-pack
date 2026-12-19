@@ -6,7 +6,7 @@ Screen a public GitHub agent-skill pack in one command, then install a reviewed 
 
 - Git, Python 3.9 or newer, Node.js with `npx`, and [uv](https://docs.astral.sh/uv/getting-started/installation/) on your PATH.
 - A public GitHub repository with a `skills/` directory containing `SKILL.md` files. Packs with other layouts are not supported in this version.
-- Network access to fetch the public repository and install the tool dependencies. The first run may download a Python 3.12 runtime through uv. Verified on Apple Silicon macOS; other platforms have not been tested.
+- Network access to fetch the public repository and install the tool dependencies. The first run may download a Python 3.12 runtime through uv. The full scan and install flow has been run on Apple Silicon macOS. CI runs the regression tests on Ubuntu and Intel macOS. Windows is not supported.
 
 ## Quick start
 
@@ -53,3 +53,7 @@ The scan report is temporary; the dependency cache stays in `cache/` next to thi
 ## Tested example
 
 In an earlier run at the pinned example commit, the tool screened 53 skills, withheld three, verified a two-skill install in a test project (`copywriting` and `cro`), and refused a direct request for the withheld `conversion-tracking` skill. Later runs with Cisco Skill Scanner 2.3.3 withheld three or four of the same 53 skills. Use the report from your run to decide which skills to review.
+
+## License
+
+[MIT](LICENSE)
