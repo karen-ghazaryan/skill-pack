@@ -6,18 +6,24 @@ Screen a public GitHub agent-skill pack in one command, then install a reviewed 
 
 - Git, Python 3.9 or newer, Node.js with `npx`, and [uv](https://docs.astral.sh/uv/getting-started/installation/) on your PATH.
 - A public GitHub repository with a `skills/` directory containing `SKILL.md` files. Packs with other layouts are not supported in this version.
-- Network access to fetch the public repository and install the tool dependencies. The first run may download a Python 3.12 runtime through uv. The full scan and install flow has been run on Apple Silicon macOS. CI runs the regression tests on Ubuntu and Intel macOS. Windows is not supported.
+- Network access to fetch the public repository and install the tool dependencies. The first run may download a Python 3.12 runtime through uv. The CI matrix covers Ubuntu, native Windows, and Intel and Apple Silicon macOS.
 
 ## Quick start
 
+Install the CLI from a checkout with `python -m pip install .` (use `py -m pip install .`
+if Python is available through the Windows launcher). Run `skill-pack --help`
+from your terminal after installation. From a source checkout you can also run
+`./skill-pack` on macOS and Linux or `py .\skill-pack` on Windows.
+
+
 ```sh
-./skill-pack coreyhaines31/marketingskills --scan-only
+skill-pack coreyhaines31/marketingskills --scan-only
 ```
 
-From your project folder, install a selection from the exact commit you reviewed. Use the path to the script in your clone of this repository:
+From your project folder, install a selection from the exact commit you reviewed. Use the installed CLI or the script in your checkout.
 
 ```sh
-/path/to/skill-pack/skill-pack coreyhaines31/marketingskills@911ac974ec2f6891e99622f6fa4b5233fde86878 \
+skill-pack coreyhaines31/marketingskills@911ac974ec2f6891e99622f6fa4b5233fde86878 \
   --skill copywriting --skill cro
 ```
 
@@ -28,10 +34,10 @@ Read the report and the selected skills' instructions and referenced files. Type
 Run verification from the project where you installed the skills.
 
 ```sh
-/path/to/skill-pack/skill-pack verify
+skill-pack verify
 ```
 
-Verification reads `skills-lock.json` and fetches each pinned public GitHub commit into a temporary checkout. It compares the files and executable bits in `.agents/skills/` with the pinned source. The report lists missing, changed, and extra files, along with entries it could not verify and installed skills without lock entries. Exit status is 0 when everything matches and 1 if verification finds a discrepancy or cannot complete.
+Verification reads `skills-lock.json` and fetches each pinned public GitHub commit into a temporary checkout. It compares file contents and, on macOS and Linux, executable bits in `.agents/skills/` with the pinned source. The report lists missing, changed, and extra files, along with entries it could not verify and installed skills without lock entries. Exit status is 0 when everything matches and 1 if verification finds a discrepancy or cannot complete.
 
 The project and lockfile are read-only during verification. This command needs Git and network access. It checks file integrity against the lockfile pins. The scan and agent behavior tests are separate steps.
 
@@ -48,7 +54,7 @@ After you approve a retry, the installer checks the interrupted transaction and 
 
 A scan is a filter, not a safety guarantee. `skill-pack` does not execute skills, test their behavior, verify external dependencies they might request later, or set Codex's runtime permissions. A Markdown-only skill can still tell an agent to read or send information. Review updates as new commits before using them.
 
-The scan report is temporary; the dependency cache stays in `cache/` next to this script. The optional local `uv` binary and the cache are ignored by Git and are not distributed with this repo.
+The scan report is temporary. Dependencies are cached in the user's cache directory. The optional local `uv` binary and the cache are ignored by Git and are not distributed with this repo.
 
 ## Tested example
 
