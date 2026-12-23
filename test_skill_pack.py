@@ -12,15 +12,23 @@ import unittest
 from unittest.mock import patch
 
 
-installer = runpy.run_path(str(Path(__file__).with_name("skill-pack")))
+installer = runpy.run_path(str(Path(__file__).with_name("skill_pack.py")))
 promote = installer["promote"]
 recover = installer["recover"]
 project_lock = installer["project_lock"]
 
 
+def directory_link(path, target):
+    if os.name == "nt":
+        subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(path), str(target)],
+                       check=True, capture_output=True)
+    else:
+        path.symlink_to(target, target_is_directory=True)
+
+
 class ScannerResultTest(unittest.TestCase):
     def test_safe_is_accepted_only_for_a_clean_result(self):
-        path = Path("/tmp/review-since").resolve()
+        path = (Path(tempfile.gettempdir()) / "review-since").resolve()
         row = {
             "skill_name": "review-since",
             "skill_path": str(path),
@@ -51,13 +59,13 @@ class VerifyCommandTest(unittest.TestCase):
         self.fetches = []
         source = self.repo / "skills/group/example"
         (source / "assets").mkdir(parents=True)
-        (source / "SKILL.md").write_text("reviewed instructions\n")
-        (source / "assets/template.txt").write_text("reviewed template\n")
-        (source / "tool.sh").write_text("#!/bin/sh\n")
+        (source / "SKILL.md").write_bytes(b"reviewed instructions\n")
+        (source / "assets/template.txt").write_bytes(b"reviewed template\n")
+        (source / "tool.sh").write_bytes(b"#!/bin/sh\n")
         (source / "tool.sh").chmod(0o755)
         second = self.repo / "skills/second"
         second.mkdir()
-        (second / "SKILL.md").write_text("second skill\n")
+        (second / "SKILL.md").write_bytes(b"second skill\n")
         self.git("init", "-q")
         self.git("add", "skills")
         self.git("commit", "-qm", "Record the reviewed skills")
@@ -112,20 +120,24 @@ class VerifyCommandTest(unittest.TestCase):
         skill = self.skills / "example"
         (skill / "SKILL.md").unlink()
         (skill / "assets/template.txt").write_text("edited\n")
-        (skill / "tool.sh").chmod(0o644)
-        (skill / "extra-link").symlink_to(self.repo, target_is_directory=True)
+        if os.name != "nt":
+            (skill / "tool.sh").chmod(0o644)
+        directory_link(skill / "extra-link", self.repo)
         shutil.rmtree(self.skills / "second")
         (self.skills / "manual").mkdir()
         status, output = self.run_verify()
         self.assertEqual(status, 1)
         for line in ("Missing: 'example/SKILL.md'", "Missing: 'second/SKILL.md'",
-                     "Changed: 'example/assets/template.txt'", "Changed: 'example/tool.sh'",
+                     "Changed: 'example/assets/template.txt'",
                      "Extra: 'example/extra-link'", "Extra (no lock entry): 'manual'"):
             self.assertIn(line, output)
 
+        if os.name != "nt":
+            self.assertIn("Changed: 'example/tool.sh'", output)
+
     def test_replaced_skill_directory_is_reported_without_following_its_link(self):
         shutil.rmtree(self.skills / "example")
-        (self.skills / "example").symlink_to(self.repo / "skills/group/example", target_is_directory=True)
+        directory_link(self.skills / "example", self.repo / "skills/group/example")
         status, output = self.run_verify()
         self.assertEqual(status, 1)
         self.assertIn("Changed: 'example'", output)
@@ -160,7 +172,7 @@ class InstallTransactionTest(unittest.TestCase):
         skill = self.source / "example"
         skill.mkdir(parents=True)
         script = skill / "tool.sh"
-        script.write_text("#!/bin/sh\n")
+        script.write_bytes(b"#!/bin/sh\n")
         script.chmod(0o755)
         (skill / "assets").mkdir()
         (skill / "assets/template.txt").write_text("fixture template")
@@ -175,27 +187,35 @@ class InstallTransactionTest(unittest.TestCase):
 
     def assert_install(self):
         self.assertEqual(set(json.loads(self.lock_path.read_text())["skills"]), {"existing", "example"})
-        self.assertEqual(self.lock_path.stat().st_mode & 0o777, 0o640)
+        if os.name != "nt":
+            self.assertEqual(self.lock_path.stat().st_mode & 0o777, 0o640)
         self.assertEqual(installer["tree"](self.skills / "example"), self.snapshots["example"])
         self.assertEqual((self.skills / "existing/SKILL.md").read_text(), "keep")
         self.assertFalse(list(self.project.glob(".skill-pack-*")))
 
     def interrupt_install(self, *, after_commit):
-        replace = Path.replace
+        worker = """
+import os
+from pathlib import Path
+import sys
+from unittest.mock import patch
 
-        def interrupt(path, target):
-            if after_commit:
-                replace(path, target)
-            os._exit(91)
+from skill_pack import promote, tree
 
-        pid = os.fork()
-        if pid == 0:
-            with patch.object(Path, "replace", interrupt):
-                self.install()
-            os._exit(92)
-        _, status = os.waitpid(pid, 0)
-        self.assertTrue(os.WIFEXITED(status))
-        self.assertEqual(os.WEXITSTATUS(status), 91)
+project, source = map(Path, sys.argv[1:3])
+replace = Path.replace
+
+def interrupt(path, target):
+    if sys.argv[3] == "True":
+        replace(path, target)
+    os._exit(91)
+
+with patch.object(Path, "replace", interrupt):
+    promote(project, source, {"example": {}}, {"example": tree(source / "example")})
+"""
+        result = subprocess.run([sys.executable, "-B", "-c", worker, str(self.project),
+                                 str(self.source), str(after_commit)], cwd=Path(__file__).parent)
+        self.assertEqual(result.returncode, 91)
         self.assertTrue(self.transaction.is_dir())
 
     def test_detected_external_lockfile_edit_survives_rollback(self):
@@ -294,10 +314,13 @@ class InstallTransactionTest(unittest.TestCase):
         unlink = os.unlink
 
         def add_note(name, *, dir_fd=None):
-            if name == "template.txt":
-                with os.fdopen(os.open("notes.txt", os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-                                       0o600, dir_fd=dir_fd), "w") as note:
-                    note.write("added during cleanup")
+            if Path(name).name == "template.txt":
+                if dir_fd is None:
+                    Path(name).with_name("notes.txt").write_text("added during cleanup")
+                else:
+                    with os.fdopen(os.open("notes.txt", os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                                           0o600, dir_fd=dir_fd), "w") as note:
+                        note.write("added during cleanup")
             unlink(name, dir_fd=dir_fd)
 
         with patch.object(os, "unlink", add_note):
@@ -318,6 +341,8 @@ class InstallTransactionTest(unittest.TestCase):
                 (Path(argv[-1]) / "skills/example/SKILL.md").write_text("fixture")
             elif argv[:2] == ["git", "rev-parse"]:
                 return subprocess.CompletedProcess(argv, 0, stdout="a" * 40 + "\n")
+            elif argv[:2] == ["git", "ls-tree"]:
+                return subprocess.CompletedProcess(argv, 0, stdout=b"")
             else:
                 json.dump({}, options["stdout"])
 
@@ -337,6 +362,76 @@ class InstallTransactionTest(unittest.TestCase):
                 self.assertEqual(staged_lock.read_bytes(), before)
                 self.assertTrue((self.skills / "example/tool.sh").is_file())
                 self.assertEqual(set(json.loads(self.lock_path.read_text())["skills"]), {"existing"})
+
+    def test_flagged_skill_is_withheld_before_approval_or_staging(self):
+        main = installer["main"]
+
+        def review_fixture(argv, cwd, env, **options):
+            if argv[:2] == ["git", "clone"]:
+                skill = Path(argv[-1]) / "skills" / "example"
+                skill.mkdir(parents=True)
+                (skill / "SKILL.md").write_text("fixture")
+            elif argv[:2] == ["git", "rev-parse"]:
+                return subprocess.CompletedProcess(argv, 0, stdout="a" * 40 + "\n")
+            elif argv[:2] == ["git", "ls-tree"]:
+                return subprocess.CompletedProcess(argv, 0, stdout=b"")
+            elif "scan-all" in argv:
+                json.dump({}, options["stdout"])
+            else:
+                self.fail(f"Unexpected command: {argv}")
+
+        def flagged(report, paths):
+            return {"example": ("HIGH", next(iter(paths)))}
+
+        output = io.StringIO()
+        original = self.lock_path.read_bytes()
+        with patch.object(sys, "argv", ["skill-pack", "fixture/pack", "--skill", "example"]), \
+                patch.object(Path, "cwd", return_value=self.project), \
+                patch.object(shutil, "which", return_value="uv"), \
+                patch.dict(main.__globals__, run=review_fixture, classify=flagged), redirect_stdout(output):
+            with self.assertRaisesRegex(ValueError, "requested skill was withheld"):
+                main()
+        self.assertIn("Withheld: example (HIGH)", output.getvalue())
+        self.assertFalse((self.skills / "example").exists())
+        self.assertEqual(self.lock_path.read_bytes(), original)
+
+    def test_approved_install_promotes_only_the_reviewed_pin(self):
+        main = installer["main"]
+        pin = "a" * 40
+        installer_command = "npx.cmd" if os.name == "nt" else "npx"
+
+        def review_fixture(argv, cwd, env, **options):
+            if argv[:2] == ["git", "clone"]:
+                shutil.copytree(self.source, Path(argv[-1]) / "skills")
+                (Path(argv[-1]) / "skills/example/SKILL.md").write_text("fixture")
+            elif argv[:2] == ["git", "rev-parse"]:
+                return subprocess.CompletedProcess(argv, 0, stdout=pin + "\n")
+            elif argv[:2] == ["git", "ls-tree"]:
+                return subprocess.CompletedProcess(argv, 0, stdout=b"")
+            elif "scan-all" in argv:
+                json.dump({}, options["stdout"])
+            elif argv[0] == installer_command:
+                self.assertIn("fixture/pack@" + pin, argv)
+                staged = cwd / ".agents/skills/example"
+                shutil.copytree(self.source / "example", staged)
+                (staged / "SKILL.md").write_text("fixture")
+                entry = {"commit": pin, "installMode": "copy"}
+                (cwd / "skills-lock.json").write_text(json.dumps({"version": 2, "skills": {"example": entry}}))
+            elif argv[:2] != ["git", "init"]:
+                self.fail(f"Unexpected command: {argv}")
+
+        def clean(report, paths):
+            return {"example": ("NONE", next(iter(paths)))}
+
+        stdin = io.StringIO("install\n")
+        with patch.object(stdin, "isatty", return_value=True), patch.object(sys, "stdin", stdin), \
+                patch.object(sys, "argv", ["skill-pack", "fixture/pack", "--skill", "example"]), \
+                patch.object(Path, "cwd", return_value=self.project), \
+                patch.object(shutil, "which", return_value="uv"), \
+                patch.dict(main.__globals__, run=review_fixture, classify=clean), redirect_stdout(io.StringIO()):
+            main()
+        self.assertEqual((self.skills / "example/SKILL.md").read_text(), "fixture")
+        self.assertEqual(json.loads(self.lock_path.read_text())["skills"]["example"]["commit"], pin)
 
     def test_two_installers_cannot_promote_to_same_project(self):
         with project_lock(self.project), self.assertRaisesRegex(ValueError, "Another install is in progress"):

@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "skill-pack-cli"
+version = "0.1.0"
+description = "Screen, install, or verify project skills from public GitHub repositories"
+requires-python = ">=3.9"
+
+[project.scripts]
+skill-pack = "skill_pack:cli"
+
+[tool.setuptools]
+py-modules = ["skill_pack"]
