@@ -534,13 +534,24 @@ def verify(target):
 
 
 def main():
+    if sys.argv[1:2] == ["audit"]:
+        parser = argparse.ArgumentParser(prog="skill-pack audit",
+                                         description="Audit project Codex and Claude Code skills without modifying them.")
+        parser.add_argument("--agent", choices=("codex", "claude-code"))
+        parser.add_argument("--compare-source", action="store_true", help="fetch recorded public GitHub pins")
+        parser.add_argument("--scan", action="store_true", help="run a locally installed Cisco Skill Scanner")
+        parser.add_argument("--json", action="store_true")
+        args = parser.parse_args(sys.argv[2:])
+        from skill_pack_audit import audit
+        return audit(Path.cwd(), args.agent, args.compare_source, args.scan, args.json)
+
     if sys.argv[1:2] == ["verify"]:
         parser = argparse.ArgumentParser(prog="skill-pack verify",
                                          description="Compare project skills with their pinned commits.")
         parser.parse_args(sys.argv[2:])
         return verify(Path.cwd())
 
-    parser = argparse.ArgumentParser(description=__doc__, epilog="Use skill-pack verify to check installed skills.")
+    parser = argparse.ArgumentParser(description=__doc__, epilog="Use skill-pack audit to inspect a project, or verify to check pinned skills.")
     parser.add_argument("source", help="public GitHub owner/repo, optionally @full-commit")
     parser.add_argument("--scan-only", action="store_true")
     parser.add_argument("--skill", action="append", help="limit the install to this skill; repeatable")
