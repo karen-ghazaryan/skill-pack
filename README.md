@@ -29,6 +29,41 @@ skill-pack coreyhaines31/marketingskills@911ac974ec2f6891e99622f6fa4b5233fde8687
 
 Read the report and the selected skills' instructions and referenced files. Type `install` (any capitalization) once to proceed, or press Enter to stop. Without any `--skill` flags, the tool proposes the entire batch that has no low-or-higher findings. `--scan-only` never installs skills. A source without a commit resolves the default branch when you run it; pass `@<full-commit>` to repeat a previous review.
 
+## Audit installed skills
+
+Run the audit from your project root. It checks `.agents/skills/` for Codex and
+`.claude/skills/` for Claude Code, including skills copied by hand and shared
+links that point inside the project.
+
+```sh
+skill-pack audit
+skill-pack audit --agent claude-code --json
+skill-pack audit --compare-source
+skill-pack audit --scan
+```
+
+The default audit works offline and reports recorded pins as unverified.
+`--compare-source` fetches supported public GitHub pins and compares the entire
+installed bundle. A standalone Claude Code copy remains unmanaged unless it
+links to the Codex installation associated with the lockfile. Unmanaged status
+means no attributable lock entry was found. It conveys no scan result.
+`--scan` requires Cisco `skill-scanner` on PATH. It applies the local static
+scanner to temporary copies of the inspected files, outside the project. Scan
+findings and integrity results are reported separately.
+
+The command leaves project files unchanged. It reports on project folders and
+does not inventory global, plugin, custom, or session-specific skills. Exit 0
+means the requested audit completed, even if it found changes or findings.
+Exit 2 means some requested evidence could not be inspected or retrieved.
+
+### Companion skill
+
+With the CLI installed on PATH, copy the [companion skill folder](skills/skill-pack-audit)
+into `.agents/skills/` for Codex or `.claude/skills/` for Claude Code, then start
+a fresh session. Ask “Which agent skills are installed in this project?” The
+agent can select the skill automatically for audit requests. For a deterministic
+audit, run the CLI directly.
+
 ## Verify installed skills
 
 Run verification from the project where you installed the skills.

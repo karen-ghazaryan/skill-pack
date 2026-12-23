@@ -31,13 +31,14 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python }}
-      - name: Run installer regression tests
-        run: python -B -m unittest -v
       - name: Install CLI and check entry points
         run: |
           python -m pip install .
           skill-pack --help
           skill-pack verify --help
+          skill-pack audit --help
+      - name: Run regression tests
+        run: python -B -m unittest -v
       - name: Smoke test the real scanner
         run: |
           python -m pip install uv
