@@ -36,7 +36,14 @@ jobs:
           $isolatedBin = New-Item -ItemType Directory -Path (Join-Path $testRoot 'bootstrap') -Force
           Copy-Item -LiteralPath $uv -Destination (Join-Path $isolatedBin.FullName 'uv.exe')
           $uv = Join-Path $isolatedBin.FullName 'uv.exe'
-          $env:Path = @($isolatedBin.FullName, (Split-Path $git)) -join ';'
+          $safePath = $env:Path -split ';' | Where-Object {
+            $_ -and !(Test-Path -LiteralPath (Join-Path $_ 'python.exe')) -and
+              !(Test-Path -LiteralPath (Join-Path $_ 'python3.exe')) -and
+              !(Test-Path -LiteralPath (Join-Path $_ 'py.exe'))
+          }
+          $env:Path = (@($isolatedBin.FullName, (Split-Path $git)) + $safePath) -join ';'
+          git --version
+          if ($LASTEXITCODE -ne 0) { throw 'Git is unavailable on the filtered PATH.' }
           $systemPython = Get-Command python, python3, py -CommandType Application -ErrorAction SilentlyContinue
           if ($systemPython) {
             throw "System Python is still on PATH: $($systemPython.Source -join ', ')"
