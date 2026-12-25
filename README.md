@@ -2,19 +2,39 @@
 
 Screen a public GitHub agent-skill pack in one command, then install a reviewed selection in the project folder you run the command from. No global skills are changed.
 
-## Requirements
-
-- Git, Python 3.9 or newer, Node.js with `npx`, and [uv](https://docs.astral.sh/uv/getting-started/installation/) on your PATH.
-- A public GitHub repository with a `skills/` directory containing `SKILL.md` files. Packs with other layouts are not supported in this version.
-- Network access to fetch the public repository and install the tool dependencies. The first run may download a Python 3.12 runtime through uv. The CI matrix covers Ubuntu, native Windows, and Intel and Apple Silicon macOS.
-
 ## Quick start
 
-Install the CLI from a checkout with `python -m pip install .` (use `py -m pip install .`
-if Python is available through the Windows launcher). Run `skill-pack --help`
-from your terminal after installation. From a source checkout you can also run
-`./skill-pack` on macOS and Linux or `py .\skill-pack` on Windows.
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and make
+sure Git is on your PATH. Then run these commands from the project you want to audit:
 
+```sh
+uv tool install --python 3.12 "git+https://github.com/karen-ghazaryan/skill-pack.git"
+skill-pack audit
+```
+
+This works in Windows PowerShell, macOS, and Linux. If Python 3.12 is
+unavailable, uv downloads and manages it during setup. The initial install
+needs internet access. If `skill-pack` is missing from PATH after installation,
+run `uv tool update-shell`, then open a new terminal. For a one-off audit
+without installing the command on PATH, run:
+
+```sh
+uv tool run --python 3.12 --from "git+https://github.com/karen-ghazaryan/skill-pack.git" skill-pack audit
+```
+
+These commands install from the repository's default branch. Append
+`@<full-commit>` to the URL to pin a specific revision. The default audit
+runs offline once the CLI is installed.
+
+If you already have Python 3.9 or newer, you can also run
+`python -m pip install .` from a checkout.
+
+## Screen and install a skill pack
+
+Screening uses Git, uv, and internet access to fetch the source and the scanner
+on first use. Installing approved skills also requires Node.js with `npx` on
+PATH. The source must be a public GitHub repository with a `skills/` directory
+containing `SKILL.md` files.
 
 ```sh
 skill-pack coreyhaines31/marketingskills --scan-only

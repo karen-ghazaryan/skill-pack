@@ -1,0 +1,77 @@
+name: Windows uv setup
+
+on:
+  push:
+    paths:
+      - '.github/workflows/windows-uv-setup.yml'
+      - 'README.md'
+      - 'pyproject.toml'
+      - 'skill_pack*.py'
+      - 'skills/skill-pack-audit/**'
+
+permissions:
+  contents: read
+
+jobs:
+  audit-with-managed-python:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
+
+      - name: Install and run the audit without system Python
+        shell: pwsh
+        run: |
+          $uv = (Get-Command uv -CommandType Application).Source
+          $git = (Get-Command git -CommandType Application).Source
+          $testRoot = Join-Path $env:RUNNER_TEMP 'skill-pack-uv-smoke'
+          $env:UV_CACHE_DIR = Join-Path $testRoot 'cache'
+          $env:UV_PYTHON_INSTALL_DIR = Join-Path $testRoot 'python'
+          $env:UV_TOOL_DIR = Join-Path $testRoot 'tools'
+          $env:UV_TOOL_BIN_DIR = Join-Path $testRoot 'bin'
+          $env:UV_NO_CONFIG = '1'
+          $env:UV_MANAGED_PYTHON = '1'
+          $env:Path = @((Split-Path $uv), (Split-Path $git), "$env:SystemRoot\System32", $env:SystemRoot) -join ';'
+          if (Get-Command python, python3, py -CommandType Application -ErrorAction SilentlyContinue) {
+            throw 'System Python is still on PATH.'
+          }
+          if (Test-Path $env:UV_PYTHON_INSTALL_DIR) {
+            throw 'Expected an empty uv Python installation directory.'
+          }
+
+          $source = "git+https://github.com/$env:GITHUB_REPOSITORY.git@$env:GITHUB_SHA"
+          & $uv tool install --python 3.12 $source
+          if ($LASTEXITCODE -ne 0) { throw 'uv tool installation failed.' }
+          $managed = & $uv python find --no-python-downloads 3.12
+          if ($LASTEXITCODE -ne 0 -or !$managed.StartsWith($env:UV_PYTHON_INSTALL_DIR, [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Expected Python installed by uv in the isolated directory.'
+          }
+          Write-Host "uv provisioned $(& $managed --version)."
+
+          $project = Join-Path $testRoot 'audit project'
+          $skill = New-Item -ItemType Directory -Path (Join-Path $project '.agents\skills\example') -Force
+          Set-Content -LiteralPath (Join-Path $skill.FullName 'SKILL.md') -Encoding utf8 -Value @(
+            '---', 'name: example', 'description: A benign audit fixture.', '---'
+          )
+          Set-Location $project
+          $before = Get-ChildItem -LiteralPath $project -Force -Recurse | ForEach-Object {
+            if ($_.PSIsContainer) { $_.FullName }
+            else { "$($_.FullName) $((Get-FileHash -LiteralPath $_.FullName).Hash)" }
+          }
+
+          $env:Path = @($env:UV_TOOL_BIN_DIR, "$env:SystemRoot\System32", $env:SystemRoot) -join ';'
+          $result = skill-pack audit --json
+          if ($LASTEXITCODE -ne 0) { throw 'skill-pack audit failed.' }
+          $report = $result | ConvertFrom-Json
+          if ($report.skills.Count -ne 1 -or $report.skills[0].name -ne 'example' -or
+              $report.skills[0].integrity.status -ne 'unmanaged' -or $report.roots.codex.status -ne 'checked') {
+            throw 'The installed audit did not report the fixture as expected.'
+          }
+          $after = Get-ChildItem -LiteralPath $project -Force -Recurse | ForEach-Object {
+            if ($_.PSIsContainer) { $_.FullName }
+            else { "$($_.FullName) $((Get-FileHash -LiteralPath $_.FullName).Hash)" }
+          }
+          if (Compare-Object $before $after) { throw 'Audit modified the project.' }
+          Write-Host 'Audit found the expected skill and left the project unchanged.'
