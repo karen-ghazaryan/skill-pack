@@ -33,9 +33,13 @@ jobs:
           $env:UV_TOOL_BIN_DIR = Join-Path $testRoot 'bin'
           $env:UV_NO_CONFIG = '1'
           $env:UV_MANAGED_PYTHON = '1'
-          $env:Path = @((Split-Path $uv), (Split-Path $git), "$env:SystemRoot\System32", $env:SystemRoot) -join ';'
-          if (Get-Command python, python3, py -CommandType Application -ErrorAction SilentlyContinue) {
-            throw 'System Python is still on PATH.'
+          $isolatedBin = New-Item -ItemType Directory -Path (Join-Path $testRoot 'bootstrap') -Force
+          Copy-Item -LiteralPath $uv -Destination (Join-Path $isolatedBin.FullName 'uv.exe')
+          $uv = Join-Path $isolatedBin.FullName 'uv.exe'
+          $env:Path = @($isolatedBin.FullName, (Split-Path $git)) -join ';'
+          $systemPython = Get-Command python, python3, py -CommandType Application -ErrorAction SilentlyContinue
+          if ($systemPython) {
+            throw "System Python is still on PATH: $($systemPython.Source -join ', ')"
           }
           if (Test-Path $env:UV_PYTHON_INSTALL_DIR) {
             throw 'Expected an empty uv Python installation directory.'
@@ -61,7 +65,7 @@ jobs:
             else { "$($_.FullName) $((Get-FileHash -LiteralPath $_.FullName).Hash)" }
           }
 
-          $env:Path = @($env:UV_TOOL_BIN_DIR, "$env:SystemRoot\System32", $env:SystemRoot) -join ';'
+          $env:Path = $env:UV_TOOL_BIN_DIR
           $result = skill-pack audit --json
           if ($LASTEXITCODE -ne 0) { throw 'skill-pack audit failed.' }
           $report = $result | ConvertFrom-Json
